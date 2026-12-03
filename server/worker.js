@@ -59,16 +59,17 @@ export default {
     const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get('Authorization') || '');
     const key = url.searchParams.get('key') || (bearer ? bearer[1] : '');
     if (key) {
+      const net = await AUTH.netFailKey(req, env);
       const p = await AUTH.keyPerson(env, key);
       if (req.method === 'GET' && PAGES.has(path) && !bearer) {
         // an old personal link: sign in, then the same page without the key in its address
-        if (!p) { if (await AUTH.tooManyFails(env)) return signInPage(url, lang, 'slow', 429); await AUTH.noteFail(env); await LOG.log(env, null, 'sign-in', 'sign in failed', { params: { via: 'link' } }); return signInPage(url, lang, 'bad', 401, path); }
+        if (!p) { if (await AUTH.tooManyFails(env, net)) return signInPage(url, lang, 'slow', 429); await AUTH.noteFail(env, net); await LOG.log(env, null, 'sign-in', 'sign in failed', { params: { via: 'link' } }); return signInPage(url, lang, 'bad', 401, path); }
         const s = await AUTH.startSession(env, url, p, 'link', true);
         await LOG.log(env, p, 'sign-in', 'sign in', { after: { method: 'link', role: p.role }, session: s.sid });
         url.searchParams.delete('key');
         return withLang(new Response(null, { status: 303, headers: { Location: path + (url.search || ''), 'Set-Cookie': s.cookie, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' } }));
       }
-      if (p) { auth = { me: p, csrf: null, sid: null }; via = 'key'; } else if (!auth) { await AUTH.noteFail(env); }
+      if (p) { auth = { me: p, csrf: null, sid: null }; via = 'key'; } else if (!auth) { await AUTH.noteFail(env, net); }
     }
     if (!auth) {
       if (req.method === 'GET' && PAGES.has(path)) return new Response(null, { status: 303, headers: { Location: '/signin?next=' + encodeURIComponent(path + url.search), 'Cache-Control': 'no-store' } });
@@ -206,9 +207,10 @@ async function signInRoute(req, env, url, lang) {
   if (!AUTH.sameOrigin(req, url)) return json({ error: 'Sign in from this site’s own page.' }, 403);
   let f; try { f = await req.formData(); } catch { return signInPage(url, lang, 'bad', 400); }
   const lg = pickLang(String(f.get('lang') || lang)), next = AUTH.safeNext(String(f.get('next') || ''));
-  if (await AUTH.tooManyFails(env)) return signInPage(url, lg, 'slow', 429, next);
+  const net = await AUTH.netFailKey(req, env);
+  if (await AUTH.tooManyFails(env, net)) return signInPage(url, lg, 'slow', 429, next);
   const p = await AUTH.keyPerson(env, String(f.get('key') || ''));
-  if (!p) { await AUTH.noteFail(env); await LOG.log(env, null, 'sign-in', 'sign in failed', { params: { via: 'password' } }); return signInPage(url, lg, 'bad', 401, next); }
+  if (!p) { await AUTH.noteFail(env, net); await LOG.log(env, null, 'sign-in', 'sign in failed', { params: { via: 'password' } }); return signInPage(url, lg, 'bad', 401, next); }
   const remember = f.get('remember') === '1';
   const s = await AUTH.startSession(env, url, p, 'password', remember);
   await LOG.log(env, p, 'sign-in', 'sign in', { after: { method: 'password', role: p.role, remember }, session: s.sid });

@@ -11,7 +11,9 @@
 const ROLES = { editor: 'Editor', viewer: 'Viewer' }; // the owner is not a row in "people": it is DASH_KEY
 export const ROLE_NAMES = ROLES;
 const SESSION_HOURS = 12, REMEMBER_DAYS = 14, LINK_DAYS = 14;
-const FAIL_LIMIT = 30; // wrong passwords per 10 minutes, all people together (keys are 256-bit random, so this is extra insurance)
+// wrong passwords (and wrong codes) per 10 minutes: from one network, and from all networks together (keys are 256-bit random,
+// so this is extra insurance; the per-network count means one attacker can no longer lock the owner out)
+const NET_FAIL_LIMIT = 10, GLOBAL_FAIL_LIMIT = 600;
 const hex = (buf) => [...new Uint8Array(buf)].map((x) => x.toString(16).padStart(2, '0')).join('');
 export const sha256 = async (text) => hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
 const rand = (n) => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(n)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -117,13 +119,41 @@ export async function csrfOk(req, url, csrf) {
   return typeof tok === 'string' && sameText(tok, csrf);
 }
 
-// wrong passwords: a count per 10 minutes for everyone together (no address or id is kept)
-const failKey = (now) => 'signin:' + new Date(now).toISOString().slice(0, 15); // e.g. signin:2026-10-08T10:3
-export async function tooManyFails(env) {
-  try { const r = await env.DB.prepare('SELECT n FROM limits_daily WHERE k = ?').bind(failKey(nowMs(env))).first(); return !!r && +r.n >= FAIL_LIMIT; } catch { return false; }
+// wrong passwords and wrong codes, counted per 10 minutes in two ways (no address or id is kept):
+// - per network (one IPv4 address, or one IPv6 /64), so one attacker cannot lock the owner out from their network;
+// - for everyone together, a high ceiling against many networks at once.
+const bucketOf = (now) => new Date(now).toISOString().slice(0, 15); // e.g. 2026-10-08T10:3 (10 minutes)
+const failKey = (now) => 'signin:' + bucketOf(now);
+// the network a request comes from: the whole IPv4 address, or the first half (the /64) of an IPv6 address
+export function networkOf(req) {
+  const ip = String(req.headers.get('CF-Connecting-IP') || '').trim().toLowerCase().split('%')[0];
+  if (!ip) return 'unknown'; // tests and a test server on this computer
+  if (!ip.includes(':')) return ip;
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (mapped) return mapped[1];
+  const [head, tail] = ip.split('::');
+  const h = head ? head.split(':') : [], tl = tail ? tail.split(':') : [];
+  const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - tl.length)).fill('0'), ...tl];
+  return groups.slice(0, 4).map((g) => g.replace(/^0+(?=.)/, '')).join(':');
 }
-export async function noteFail(env) {
-  try { await env.DB.prepare('INSERT INTO limits_daily (k, n) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET n = n + 1').bind(failKey(nowMs(env))).run(); } catch {}
+// the per-network counter's key: a hash salted with DASH_KEY and the 10-minute window, so the address cannot be read back
+// and the same network gets a new key every window
+export async function netFailKey(req, env) {
+  const b = bucketOf(nowMs(env));
+  return 'signin:' + b + '|' + (await sha256('net:' + String(env.DASH_KEY || '').trim() + ':' + b + ':' + networkOf(req))).slice(0, 16);
+}
+export async function tooManyFails(env, netKey) {
+  try {
+    const g = failKey(nowMs(env));
+    const rows = netKey
+      ? ((await env.DB.prepare('SELECT k, n FROM limits_daily WHERE k IN (?, ?)').bind(g, netKey).all()).results || [])
+      : [await env.DB.prepare('SELECT k, n FROM limits_daily WHERE k = ?').bind(g).first()].filter(Boolean);
+    return rows.some((r) => +r.n >= (r.k === g ? GLOBAL_FAIL_LIMIT : NET_FAIL_LIMIT));
+  } catch { return false; }
+}
+export async function noteFail(env, netKey) {
+  const q = 'INSERT INTO limits_daily (k, n) VALUES (?, 1) ON CONFLICT(k) DO UPDATE SET n = n + 1';
+  try { await env.DB.batch([env.DB.prepare(q).bind(failKey(nowMs(env))), ...(netKey ? [env.DB.prepare(q).bind(netKey)] : [])]); } catch {}
 }
 // a "next" address after sign-in: only our own pages
 export function safeNext(next) {

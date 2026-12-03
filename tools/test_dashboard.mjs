@@ -166,10 +166,11 @@ env.DASH_KEY = 'a-new-owner-word';
 ok((await call('/dashboard', { jar: remJar })).status === 303, 'a new DASH_KEY ends old owner sign-ins');
 env.DASH_KEY = 'owner-secret-word';
 ok((await call('/dashboard', { jar: owner.jar })).status === 200, 'and the same key again restores them (fingerprint of the key)');
-// wrong passwords are throttled
-for (let i = 0; i < 31; i++) await signIn('guess-' + i);
+// wrong passwords are throttled per network (these test requests carry no address, so they share one network)
+for (let i = 0; i < 10; i++) await signIn('guess-' + i);
 s = await signIn('owner-secret-word');
-ok(s.r.status === 429, 'after 30 wrong passwords in 10 minutes: wait', s.r.status);
+ok(s.r.status === 429, 'after 10 wrong passwords from one network in 10 minutes: wait', s.r.status);
+ok(!db.prepare("SELECT k FROM limits_daily WHERE k LIKE 'signin:%'").all().some((x) => /unknown/.test(x.k)), 'the network is kept only as a hash');
 db.exec("DELETE FROM limits_daily WHERE k LIKE 'signin:%'");
 
 /* ---------------- pages ---------------- */
@@ -238,7 +239,7 @@ ok(corr && corr.target === 'report:testrep-000001' && JSON.parse(corr.before).st
 const role = L("action = 'change role'")[0];
 ok(role && JSON.parse(role.before).role === 'viewer' && JSON.parse(role.after).role === 'editor', 'role change: before and after', role);
 ok(L("action = 'remove access'").length === 1 && L("action = 'add person'").length === 2, 'people changes logged');
-ok(L("category = 'sign-in' AND action = 'sign in'").length >= 4 && L("action = 'sign in failed'").length >= 30 && L("action = 'sign out'").length === 1, 'sign-ins, failures and sign-outs logged');
+ok(L("category = 'sign-in' AND action = 'sign in'").length >= 4 && L("action = 'sign in failed'").length >= 10 && L("action = 'sign out'").length === 1, 'sign-ins, failures and sign-outs logged');
 const ex = L("category = 'export' AND action = 'export usage csv'")[0];
 ok(ex && ex.row_count > 0 && /^[0-9a-f]{64}$/.test(ex.sha256) && JSON.parse(ex.params).period === 'week' && ex.session && ex.who === 'Owner', 'export logged with filters, rows, SHA-256 and sign-in', ex);
 ok(L("action LIKE 'export disease watch dhis2%'").length === 2, 'DHIS2 exports logged');
